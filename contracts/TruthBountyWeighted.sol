@@ -79,6 +79,18 @@ contract TruthBountyWeighted is ResolverRoleTimelock, ReentrancyGuard, Pausable,
     uint256 public constant MAX_REPUTATION_STALENESS = 1 hours;
     /// @notice Threshold above which a withdrawal is considered "large" and requires a 2-day cooldown (#152)
     uint256 public constant LARGE_WITHDRAWAL_THRESHOLD = 10_000 * TOKEN_DECIMALS_MULTIPLIER;
+
+    /// @notice Default appeal window duration (7 days)
+    uint256 public constant DEFAULT_APPEAL_WINDOW_DURATION = 7 days;
+    /// @notice Governance bounds for appeal window duration
+    uint256 public constant MIN_APPEAL_WINDOW_DURATION = 1 days;
+    uint256 public constant MAX_APPEAL_WINDOW_DURATION = 14 days;
+    /// @notice Default appeal threshold to overturn provisional outcome (66%)
+    uint256 public constant DEFAULT_APPEAL_THRESHOLD_PERCENT = 66;
+    /// @notice Minimum bond required to file an appeal
+    uint256 public constant DEFAULT_MIN_APPEAL_BOND = 500 * TOKEN_DECIMALS_MULTIPLIER;
+    /// @notice Only one appeal allowed per claim (V2 requirement)
+    bool public constant MAX_APPEALS_PER_CLAIM = false;
     // ============ State Variables ============
 
     /// @notice Token contract for staking and rewards
@@ -96,6 +108,9 @@ contract TruthBountyWeighted is ResolverRoleTimelock, ReentrancyGuard, Pausable,
     uint256 public rewardPercent = DEFAULT_REWARD_PERCENT;
     uint256 public slashPercent = DEFAULT_SLASH_PERCENT;
     uint256 public reputationUpdateGracePeriod = DEFAULT_REPUTATION_UPDATE_GRACE_PERIOD;
+    uint256 public appealWindowDuration = DEFAULT_APPEAL_WINDOW_DURATION;
+    uint256 public appealThresholdPercent = DEFAULT_APPEAL_THRESHOLD_PERCENT;
+    uint256 public minAppealBond = DEFAULT_MIN_APPEAL_BOND;
 
     // Governance parameter IDs for reference
     bytes32 public constant GOVERNANCE_PARAM_VERIFICATION_WINDOW = keccak256("VERIFICATION_WINDOW_DURATION");
@@ -105,6 +120,9 @@ contract TruthBountyWeighted is ResolverRoleTimelock, ReentrancyGuard, Pausable,
     bytes32 public constant GOVERNANCE_PARAM_REWARD = keccak256("REWARD_PERCENT");
     bytes32 public constant GOVERNANCE_PARAM_SLASH = keccak256("SLASH_PERCENT");
     bytes32 public constant GOVERNANCE_PARAM_REPUTATION_GRACE_PERIOD = keccak256("REPUTATION_UPDATE_GRACE_PERIOD");
+    bytes32 public constant GOVERNANCE_PARAM_APPEAL_WINDOW = keccak256("APPEAL_WINDOW_DURATION");
+    bytes32 public constant GOVERNANCE_PARAM_APPEAL_THRESHOLD = keccak256("APPEAL_THRESHOLD_PERCENT");
+    bytes32 public constant GOVERNANCE_PARAM_MIN_APPEAL_BOND = keccak256("MIN_APPEAL_BOND");
 
     /// @notice Minimum reputation score (10% = 0.1)
     uint256 public minReputationScore = MIN_REPUTATION_SCORE;
@@ -120,18 +138,45 @@ contract TruthBountyWeighted is ResolverRoleTimelock, ReentrancyGuard, Pausable,
 
     // ============ Structs ============
 
+    /// @notice Claim lifecycle states for V2 appeal and finalization workflow
+    enum ClaimState {
+        Active,         // Initial state: verification window open
+        Settled,        // Initial settlement completed, appeal possible
+        Disputed,       // Appeal round in progress
+        Finalized       // Appeal round completed, irreversible
+    }
+
+    struct Appeal {
+        uint256 appealWindowEnd;
+        bool isOpen;
+        uint256 totalAppealWeightedFor;
+        uint256 totalAppealWeightedAgainst;
+        uint256 totalAppealStakedFor;
+        uint256 totalAppealStakedAgainst;
+        bool provisionalOutcome; // Outcome from initial settlement
+    }
+
+    struct BondDisposition {
+        mapping(address => uint256) challengerBondReturn;
+        mapping(address => uint256) challengerBondSlashed;
+        mapping(address => uint256) appellantBondReturn;
+        mapping(address => uint256) appellantBondSlashed;
+    }
+
     struct Claim {
         uint256 id;
         address submitter;
         string content;
         uint256 createdAt;
         uint256 verificationWindowEnd;
-        bool settled;
-        uint256 totalWeightedFor;      // Weighted votes for claim (NEW)
-        uint256 totalWeightedAgainst;  // Weighted votes against claim (NEW)
-        uint256 totalStakeAmount;      // Total raw stake amount
-        uint256 totalStakedFor;        // Total raw stake for (support)
-        uint256 totalStakedAgainst;    // Total raw stake against
+        ClaimState state;
+        uint256 totalWeightedFor;      // Weighted votes for claim (initial)
+        uint256 totalWeightedAgainst;  // Weighted votes against claim (initial)
+        uint256 totalStakeAmount;      // Total raw stake amount (initial)
+        uint256 totalStakedFor;        // Total raw stake for (support, initial)
+        uint256 totalStakedAgainst;    // Total raw stake against (initial)
+        Appeal appeal;                 // Appeal round state
+        bool finalOutcome;             // Final outcome after appeal
     }
 
     struct Vote {
@@ -207,6 +252,29 @@ contract TruthBountyWeighted is ResolverRoleTimelock, ReentrancyGuard, Pausable,
         uint256 totalWeightedAgainst,
         uint256 totalRewards,
         uint256 totalSlashed
+    );
+
+    event AppealInitiated(
+        uint256 indexed claimId,
+        uint256 appealWindowEnd,
+        bool provisionalOutcome
+    );
+
+    event AppealFinalized(
+        uint256 indexed claimId,
+        bool finalOutcome,
+        uint256 totalAppealWeightedFor,
+        uint256 totalAppealWeightedAgainst,
+        bool challengeSucceeded
+    );
+
+    event ClaimFinalized(
+        uint256 indexed claimId,
+        bool finalOutcome,
+        uint256 totalChallengerBondsReturned,
+        uint256 totalChallengerBondsSlashed,
+        uint256 totalAppellantBondsReturned,
+        uint256 totalAppellantBondsSlashed
     );
 
     event RewardsDistributed(
@@ -294,12 +362,22 @@ contract TruthBountyWeighted is ResolverRoleTimelock, ReentrancyGuard, Pausable,
             content: content,
             createdAt: block.timestamp,
             verificationWindowEnd: verificationWindowEnd,
-            settled: false,
+            state: ClaimState.Active,
             totalWeightedFor: 0,
             totalWeightedAgainst: 0,
             totalStakeAmount: 0,
             totalStakedFor: 0,
-            totalStakedAgainst: 0
+            totalStakedAgainst: 0,
+            appeal: Appeal({
+                appealWindowEnd: 0,
+                isOpen: false,
+                totalAppealWeightedFor: 0,
+                totalAppealWeightedAgainst: 0,
+                totalAppealStakedFor: 0,
+                totalAppealStakedAgainst: 0,
+                provisionalOutcome: false
+            }),
+            finalOutcome: false
         });
 
         emit ClaimCreated(claimId, msg.sender, content, verificationWindowEnd);
@@ -375,7 +453,7 @@ contract TruthBountyWeighted is ResolverRoleTimelock, ReentrancyGuard, Pausable,
         Claim storage claim = claims[claimId];
         require(claim.submitter != address(0), "Claim does not exist");
         require(block.timestamp < claim.verificationWindowEnd, "Verification window closed");
-        require(!claim.settled, "Claim already settled");
+        require(claim.state == ClaimState.Active, "Voting only allowed on active claims");
         require(!votes[claimId][msg.sender].voted, "Already voted");
         require(stakeAmount >= minStakeAmount, "Stake below minimum");
         require(
@@ -440,10 +518,10 @@ contract TruthBountyWeighted is ResolverRoleTimelock, ReentrancyGuard, Pausable,
         Claim storage claim = claims[claimId];
         require(claim.submitter != address(0), "Claim does not exist");
         require(block.timestamp >= claim.verificationWindowEnd + confirmationDelay, "Confirmation delay pending");
-        require(!claim.settled, "Claim already settled");
+        require(claim.state == ClaimState.Active, "Can only settle active claims");
         require(claim.totalStakeAmount > 0, "No votes cast");
 
-        claim.settled = true;
+        claim.state = ClaimState.Settled;
 
         // Determine outcome based on WEIGHTED votes. Exact ties are resolved as
         // a refund-only outcome so no side is left unable to recover stake.
@@ -465,6 +543,133 @@ contract TruthBountyWeighted is ResolverRoleTimelock, ReentrancyGuard, Pausable,
             rewardAmount,
             slashedAmount
         );
+    }
+
+    /**
+     * @notice Initiate an appeal on a settled claim (only one appeal allowed per V2 requirements)
+     * @param claimId The ID of the claim to appeal
+     */
+    function initiateAppeal(uint256 claimId) external nonReentrant whenNotPaused {
+        Claim storage claim = claims[claimId];
+        require(claim.submitter != address(0), "Claim does not exist");
+        require(claim.state == ClaimState.Settled, "Can only appeal settled claims");
+        require(!claim.appeal.isOpen, "Appeal already initiated");
+        
+        // Collect appeal bond from appellant
+        require(bountyToken.transferFrom(msg.sender, address(this), minAppealBond), "Appeal bond transfer failed");
+        
+        // Open appeal window
+        uint256 appealWindowEnd = block.timestamp + appealWindowDuration;
+        claim.appeal = Appeal({
+            appealWindowEnd: appealWindowEnd,
+            isOpen: true,
+            totalAppealWeightedFor: 0,
+            totalAppealWeightedAgainst: 0,
+            totalAppealStakedFor: 0,
+            totalAppealStakedAgainst: 0,
+            provisionalOutcome: settlementResults[claimId].passed
+        });
+        
+        // Transition claim to Disputed state
+        claim.state = ClaimState.Disputed;
+        
+        emit AppealInitiated(claimId, appealWindowEnd, claim.appeal.provisionalOutcome);
+    }
+
+    /**
+     * @notice Vote on an active appeal
+     * @param claimId The ID of the disputed claim
+     * @param supportAppeal true to support the appeal (overturn provisional outcome), false to uphold it
+     * @param stakeAmount Amount of stake to commit to this appeal vote
+     */
+    function voteOnAppeal(
+        uint256 claimId,
+        bool supportAppeal,
+        uint256 stakeAmount
+    ) external nonReentrant whenNotPaused {
+        _voteOnAppeal(claimId, supportAppeal, stakeAmount, 0, 0);
+    }
+
+    /**
+     * @notice Vote on an appeal with reputation staleness validation
+     */
+    function voteOnAppealWithValidation(
+        uint256 claimId,
+        bool supportAppeal,
+        uint256 stakeAmount,
+        uint256 expectedReputation,
+        uint256 maxReputationDrift
+    ) external nonReentrant whenNotPaused {
+        _voteOnAppeal(claimId, supportAppeal, stakeAmount, expectedReputation, maxReputationDrift);
+    }
+
+    /**
+     * @notice Internal vote function for appeals
+     */
+    function _voteOnAppeal(
+        uint256 claimId,
+        bool supportAppeal,
+        uint256 stakeAmount,
+        uint256 expectedReputation,
+        uint256 maxReputationDrift
+    ) internal {
+        Claim storage claim = claims[claimId];
+        require(claim.submitter != address(0), "Claim does not exist");
+        require(block.timestamp < claim.appeal.appealWindowEnd, "Appeal window closed");
+        require(claim.state == ClaimState.Disputed, "Appeal voting only allowed on disputed claims");
+        require(!votes[claimId][msg.sender].voted, "Already voted on this claim");
+        require(stakeAmount >= minStakeAmount, "Stake below minimum");
+        require(
+            verifierStakes[msg.sender].totalStaked >=
+                verifierStakes[msg.sender].activeStakes + stakeAmount,
+            "Insufficient available stake"
+        );
+
+        // Calculate weighted stake based on reputation (same as main voting)
+        uint256 reputationScore = _getReputationScore(msg.sender);
+        
+        // Validate reputation staleness if expected reputation is provided
+        if (expectedReputation > 0) {
+            _validateReputationFreshness(msg.sender, reputationScore, expectedReputation, maxReputationDrift);
+        }
+        
+        uint256 effectiveStake = _calculateEffectiveStake(stakeAmount, reputationScore);
+
+        // Lock the raw stake
+        verifierStakes[msg.sender].activeStakes += stakeAmount;
+
+        // Record the vote
+        votes[claimId][msg.sender] = Vote({
+            voted: true,
+            support: supportAppeal,
+            stakeAmount: stakeAmount,
+            effectiveStake: effectiveStake,
+            reputationScore: reputationScore,
+            rewardClaimed: false,
+            stakeReturned: false,
+            slashAmount: 0
+        });
+
+        // Store reputation snapshot
+        reputationSnapshots[msg.sender] = ReputationSnapshot({
+            reputationScore: reputationScore,
+            timestamp: block.timestamp
+        });
+        emit ReputationSnapshotRecorded(msg.sender, reputationScore, block.timestamp);
+
+        // Track this voter for settlement calculations
+        claimVoters[claimId].push(msg.sender);
+
+        // Update appeal totals
+        if (supportAppeal) {
+            claim.appeal.totalAppealWeightedFor += effectiveStake;
+            claim.appeal.totalAppealStakedFor += stakeAmount;
+        } else {
+            claim.appeal.totalAppealWeightedAgainst += effectiveStake;
+            claim.appeal.totalAppealStakedAgainst += stakeAmount;
+        }
+
+        emit VoteCast(claimId, msg.sender, supportAppeal, stakeAmount, effectiveStake, reputationScore);
     }
 
     /**
@@ -579,6 +784,113 @@ contract TruthBountyWeighted is ResolverRoleTimelock, ReentrancyGuard, Pausable,
             require(bountyToken.transfer(msg.sender, stakeToReturn), "Stake transfer failed");
             emit StakeWithdrawn(msg.sender, stakeToReturn);
         }
+    }
+
+    /**
+     * @notice Finalize an appeal after the appeal window closes (callable by any account)
+     * @dev Implements appeal aggregation and final claim resolution - becomes immutable once called
+     * @param claimId The ID of the disputed claim to finalize
+     */
+    function finalizeAppeal(uint256 claimId) external nonReentrant whenNotPaused {
+        Claim storage claim = claims[claimId];
+        require(claim.submitter != address(0), "Claim does not exist");
+        require(claim.state == ClaimState.Disputed, "Can only finalize disputed claims");
+        require(block.timestamp >= claim.appeal.appealWindowEnd + confirmationDelay, "Appeal confirmation delay pending");
+
+        // Close the appeal window
+        claim.appeal.isOpen = false;
+
+        // Aggregate appeal votes and determine final outcome using canonical appeal threshold
+        bool appealPassed = _determineAppealOutcome(
+            claim.appeal.totalAppealWeightedFor,
+            claim.appeal.totalAppealWeightedAgainst
+        );
+
+        // Final outcome is: if appeal passed, reverse provisional outcome; else keep provisional
+        bool finalOutcome = appealPassed ? !claim.appeal.provisionalOutcome : claim.appeal.provisionalOutcome;
+        claim.finalOutcome = finalOutcome;
+
+        // Determine if challenge succeeded (appeal passed means challenger succeeded)
+        bool challengeSucceeded = appealPassed;
+
+        // Emit AppealFinalized event with all results
+        emit AppealFinalized(
+            claimId,
+            finalOutcome,
+            claim.appeal.totalAppealWeightedFor,
+            claim.appeal.totalAppealWeightedAgainst,
+            challengeSucceeded
+        );
+
+        // Calculate bond dispositions for appellant and challengers (create accounting instructions)
+        (uint256 totalChallengerBondsReturned, uint256 totalChallengerBondsSlashed,
+         uint256 totalAppellantBondsReturned, uint256 totalAppellantBondsSlashed) = _calculateBondDispositions(
+            claimId,
+            challengeSucceeded
+        );
+
+        // Transition claim to Finalized state (irreversible)
+        claim.state = ClaimState.Finalized;
+
+        // Emit ClaimFinalized event with complete bond disposition instructions
+        emit ClaimFinalized(
+            claimId,
+            finalOutcome,
+            totalChallengerBondsReturned,
+            totalChallengerBondsSlashed,
+            totalAppellantBondsReturned,
+            totalAppellantBondsSlashed
+        );
+    }
+
+    /**
+     * @notice Determine appeal outcome using the appeal-specific threshold
+     */
+    function _determineAppealOutcome(
+        uint256 weightedFor,
+        uint256 weightedAgainst
+    ) internal view returns (bool) {
+        uint256 totalWeighted = weightedFor + weightedAgainst;
+        if (totalWeighted == 0) return false; // If no appeal votes, uphold original outcome
+
+        uint256 forPercent = (weightedFor * PERCENT_DENOMINATOR) / totalWeighted;
+        return forPercent >= appealThresholdPercent;
+    }
+
+    /**
+     * @notice Calculate bond dispositions based on appeal outcome
+     * @dev Produces typed accounting instructions, does not distribute funds directly
+     */
+    function _calculateBondDispositions(
+        uint256 claimId,
+        bool challengeSucceeded
+    ) internal returns (
+        uint256 totalChallengerBondsReturned,
+        uint256 totalChallengerBondsSlashed,
+        uint256 totalAppellantBondsReturned,
+        uint256 totalAppellantBondsSlashed
+    ) {
+        // For this implementation, the appellant is the one who initiated the appeal
+        // In a full implementation, we would track all appellant/challenger bonds
+        // Here we implement the core logic for the initial appellant bond
+        if (challengeSucceeded) {
+            // If challenge succeeded, return full appellant bond
+            totalAppellantBondsReturned = minAppealBond;
+            totalChallengerBondsSlashed = 0;
+        } else {
+            // If challenge failed, slash the appellant's bond
+            totalAppellantBondsSlashed = minAppealBond;
+            totalAppellantBondsReturned = 0;
+        }
+
+        // Additional logic for other challengers would be added here in a full implementation
+        // This maintains the requirement to produce immutable accounting instructions
+        return (
+            totalChallengerBondsReturned,
+            totalChallengerBondsSlashed,
+            totalAppellantBondsReturned,
+            totalAppellantBondsSlashed
+        );
     }
 
     /**
@@ -1074,6 +1386,50 @@ contract TruthBountyWeighted is ResolverRoleTimelock, ReentrancyGuard, Pausable,
         
         emit ParameterUpdatedByGovernance(GOVERNANCE_PARAM_REPUTATION_GRACE_PERIOD, old, newGracePeriod);
         emit ReputationUpdateGracePeriodUpdated(newGracePeriod);
+    }
+
+    /**
+     * @notice Update appeal window duration (governance or admin)
+     * @param newDuration New duration in seconds
+     */
+    function setAppealWindowDuration(uint256 newDuration) external onlyGovernanceOrAdmin {
+        require(
+            newDuration >= MIN_APPEAL_WINDOW_DURATION
+                && newDuration <= MAX_APPEAL_WINDOW_DURATION,
+            "Invalid duration"
+        );
+        
+        uint256 oldDuration = appealWindowDuration;
+        appealWindowDuration = newDuration;
+        
+        emit ParameterUpdatedByGovernance(GOVERNANCE_PARAM_APPEAL_WINDOW, oldDuration, newDuration);
+    }
+
+    /**
+     * @notice Update appeal threshold percentage (governance or admin)
+     * @param newThreshold New threshold (1-100)
+     */
+    function setAppealThresholdPercent(uint256 newThreshold) external onlyGovernanceOrAdmin {
+        require(newThreshold > 0 && newThreshold <= PERCENT_DENOMINATOR, "Invalid threshold");
+        
+        uint256 old = appealThresholdPercent;
+        appealThresholdPercent = newThreshold;
+        
+        emit ParameterUpdatedByGovernance(GOVERNANCE_PARAM_APPEAL_THRESHOLD, old, newThreshold);
+    }
+
+    /**
+     * @notice Update minimum appeal bond (governance or admin)
+     * @param newAmount New minimum appeal bond amount
+     */
+    function setMinAppealBond(uint256 newAmount) external onlyGovernanceOrAdmin {
+        require(newAmount > 0, "Invalid amount");
+        require(newAmount <= bountyToken.totalSupply(), "Min bond exceeds token supply");
+        
+        uint256 oldAmount = minAppealBond;
+        minAppealBond = newAmount;
+        
+        emit ParameterUpdatedByGovernance(GOVERNANCE_PARAM_MIN_APPEAL_BOND, oldAmount, newAmount);
     }
 
     // ============ View Functions ============
